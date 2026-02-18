@@ -6,20 +6,18 @@
 
 The map-first, single-page, statically-hosted STAC visualizer at <https://developmentseed.org/stac-map>.
 
+Includes:
+
+- Client-side COG rendering via [deck.gl-raster](https://github.com/developmentseed/deck.gl-raster)
+- Render collections via some web map services (see https://github.com/developmentseed/stac-map/issues/314 for which ones we haven't implemented yet)
+- [stac-geoparquet](https://github.com/radiantearth/stac-geoparquet-spec) visualization, upload, and export
+
 <!-- markdownlint-disable MD033 -->
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="img/stac-map-dark.png">
   <img alt="stac-map with eoAPI DevSeed loaded in " src="img/stac-map-light.png">
 </picture>
 <!-- markdownlint-enable MD033 -->
-
-Includes:
-
-- Natural language collection search
-- **stac-geoparquet** visualization, upload, and download
-
-> [!WARNING]
-> This application is in its infancy :baby: and will change significantly and/or break at any time.
 
 ## Development
 
@@ -34,7 +32,7 @@ yarn dev
 
 This will open a development server at <http://localhost:5173/stac-map/>.
 
-We have some code quality checks/tools:
+We have some code quality checks:
 
 ```shell
 yarn lint
@@ -53,14 +51,34 @@ yarn test
 We have some [architecture documentation](./docs/architecture.md) to help you get the lay of the land.
 We use Github [Pull Requests](https://github.com/developmentseed/stac-map/pulls) to propose changes, and [Issues](https://github.com/developmentseed/stac-map/issues) to report bugs and request features.
 
-We use [semantic-release](https://github.com/semantic-release/semantic-release?tab=readme-ov-file) to create [releases](https://github.com/developmentseed/stac-map/releases).
+We use [release-please](https://github.com/googleapis/release-please) to create [releases](https://github.com/developmentseed/stac-map/releases).
 This requires our commit messages to conform to [Conventional Commits](https://www.conventionalcommits.org/en/v1.0.0/).
 
 ## Deploying
 
 See [deploy.yaml](./.github/workflows/deploy.yaml) for a (drop-dead simple) example of deploying this application as a static site via Github Pages.
 
-## Versioning
+### White-label deployment
 
-For now, we use a form of [Sentimental Versioning](https://github.com/dominictarr/sentimental-versioning#readme), where we use MAJOR, MINOR, and PATCH versions to communicate the "weight" of changes.
-We may formalize our releases into a stricter form of [Semantic Versioning](https://semver.org/) at some point in the future.
+You can deploy your own customized version of stac-map using environment variables:
+
+| Variable            | Description                        | Default            |
+| ------------------- | ---------------------------------- | ------------------ |
+| `VITE_BASE_PATH`    | URL path prefix (e.g., `/my-app/`) | `/stac-map/`       |
+| `VITE_DEFAULT_HREF` | STAC resource to load on startup   | None (shows intro) |
+
+Example:
+
+```shell
+VITE_BASE_PATH=/ VITE_DEFAULT_HREF=https://my-stac-api.com yarn build
+```
+
+Or create a `.env` file:
+
+```shell
+VITE_BASE_PATH=/
+VITE_DEFAULT_HREF=https://my-stac-api.com
+```
+
+Then run `yarn build` and deploy the `dist/` directory to your static hosting provider.
+For an example of white-labeling **stac-map**, see https://github.com/gadomski/eoapi.stac-map.io.

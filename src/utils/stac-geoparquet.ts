@@ -1,5 +1,5 @@
-import { io } from "@geoarrow/geoarrow-js";
-import type { AsyncDuckDBConnection } from "@duckdb/duckdb-wasm";
+import { AsyncDuckDBConnection } from "@duckdb/duckdb-wasm";
+import { data, io } from "@geoarrow/geoarrow-js";
 import {
   Binary,
   Data,
@@ -9,114 +9,224 @@ import {
   vectorFromArray,
 } from "apache-arrow";
 import * as stacWasm from "stac-wasm";
-import type { DatetimeBounds, StacItemCollection } from "../types/stac";
+import type { DatetimeFilter } from "../store/datetime";
+import type { StacItemCollection } from "../types/stac";
 
-export async function getStacGeoparquet(
-  href: string,
-  connection: AsyncDuckDBConnection
-) {
-  const { startDatetimeColumnName, endDatetimeColumnName } =
-    await getStacGeoparquetDatetimeColumns(href, connection);
+export const SUPPORTED_GEOMETRY_TYPES = ["point", "polygon"] as const;
 
-  const summaryResult = await connection.query(
-    `SELECT COUNT(*) as count, MIN(bbox.xmin) as xmin, MIN(bbox.ymin) as ymin, MAX(bbox.xmax) as xmax, MAX(bbox.ymax) as ymax, MIN(${startDatetimeColumnName}) as start_datetime, MAX(${endDatetimeColumnName}) as end_datetime FROM read_parquet('${href}')`
-  );
-  const summaryRow = summaryResult.toArray().map((row) => row.toJSON())[0];
+export async function executeDuckdbQuery({
+  connection,
+  select,
+  href,
+  where,
+  hivePartitioning,
+}: {
+  connection: AsyncDuckDBConnection;
+  select: string;
+  href: string;
+  where?: string;
+  hivePartitioning: boolean;
+}) {
+  let query = `SELECT ${select} FROM read_parquet('${href}', hive_partitioning = ${hivePartitioning})`;
+  if (where) {
+    query += ` WHERE ${where}`;
+  }
+  console.log(query);
 
-  const kvMetadataResult = await connection.query(
-    `SELECT key, value FROM parquet_kv_metadata('${href}')`
-  );
-  const decoder = new TextDecoder("utf-8");
-  const kvMetadata = Object.fromEntries(
-    kvMetadataResult.toArray().map((row) => {
-      const jsonRow = row.toJSON();
-      const key = decoder.decode(jsonRow.key);
-      let value;
-      try {
-        value = JSON.parse(decoder.decode(jsonRow.value));
-      } catch {
-        // pass
-      }
-      return [key, value];
-    })
-  );
+  return await connection.query(query);
+}
+export type SupportedGeometryType = (typeof SUPPORTED_GEOMETRY_TYPES)[number];
 
+export async function fetchStacGeoparquet({
+  href,
+  connection,
+  hivePartitioning,
+}: {
+  href: string;
+  connection: AsyncDuckDBConnection;
+  hivePartitioning: boolean;
+}): Promise<StacItemCollection> {
+  const result = await executeDuckdbQuery({
+    connection,
+    href,
+    hivePartitioning,
+    select:
+      "COUNT(*) as count, MIN(bbox.xmin) as xmin, MIN(bbox.ymin) as ymin, MAX(bbox.xmax) as xmax, MAX(bbox.ymax) as ymax",
+  });
+  const row = result.toArray().map((row) => row.toJSON())[0];
   return {
     type: "FeatureCollection",
-    bbox: [summaryRow.xmin, summaryRow.ymin, summaryRow.xmax, summaryRow.ymax],
+    id: href.split("/").pop(),
+    description: `A stac-geoparquet file with ${row.count} item${row.count === 1 ? "" : "s"}`,
+    bbox: [row.xmin, row.ymin, row.xmax, row.ymax],
     features: [],
-    title: href.split("/").at(-1),
-    description: `A stac-geoparquet file with ${summaryRow.count} items`,
-    start_datetime: summaryRow.start_datetime
-      ? new Date(summaryRow.start_datetime).toLocaleString()
-      : null,
-    end_datetime: summaryRow.end_datetime
-      ? new Date(summaryRow.end_datetime).toLocaleString()
-      : null,
-    geoparquet_metadata: kvMetadata,
-  } as StacItemCollection;
+    assets: {
+      data: {
+        href: href,
+        type: "application/vnd.apache.parquet",
+      },
+    },
+  };
 }
 
-export async function getStacGeoparquetTable(
-  href: string,
-  connection: AsyncDuckDBConnection,
-  datetimeBounds: DatetimeBounds | undefined
-) {
+export async function fetchStacGeoparquetDatetimeBounds({
+  href,
+  connection,
+  hivePartitioning,
+}: {
+  href: string;
+  connection: AsyncDuckDBConnection;
+  hivePartitioning: boolean;
+}): Promise<{ start: Date; end: Date } | null> {
   const { startDatetimeColumnName, endDatetimeColumnName } =
-    await getStacGeoparquetDatetimeColumns(href, connection);
+    await fetchStacGeoparquetDatetimeColumns(
+      href,
+      connection,
+      hivePartitioning
+    );
+  if (!startDatetimeColumnName || !endDatetimeColumnName) return null;
+  const result = await executeDuckdbQuery({
+    connection,
+    href,
+    hivePartitioning,
+    select: `MIN(${startDatetimeColumnName}) as start, MAX(${endDatetimeColumnName}) as end`,
+  });
+  const row = result.toArray().map((row) => row.toJSON())[0];
+  return {
+    start: new Date(row.start),
+    end: new Date(row.end),
+  };
+}
 
-  let query = `SELECT ST_AsWKB(geometry) as geometry, id FROM read_parquet('${href}')`;
-  if (datetimeBounds) {
-    query += ` WHERE ${startDatetimeColumnName} >= DATETIME '${datetimeBounds.start.toISOString()}'  AND ${endDatetimeColumnName} <= DATETIME '${datetimeBounds.end.toISOString()}'`;
+export async function fetchStacGeoparquetTable({
+  href,
+  connection,
+  datetimeFilter,
+  hivePartitioning,
+}: {
+  href: string;
+  connection: AsyncDuckDBConnection;
+  datetimeFilter: DatetimeFilter | null;
+  hivePartitioning: boolean;
+}) {
+  let where: string | undefined;
+  if (datetimeFilter) {
+    const { startDatetimeColumnName, endDatetimeColumnName } =
+      await fetchStacGeoparquetDatetimeColumns(
+        href,
+        connection,
+        hivePartitioning
+      );
+    if (!startDatetimeColumnName || !endDatetimeColumnName) return null;
+    const { start, end } = datetimeFilter;
+    where = `${startDatetimeColumnName} >= '${start.toISOString()}' AND ${endDatetimeColumnName} <= '${end.toISOString()}'`;
   }
-  const result = await connection.query(query);
+  const result = await executeDuckdbQuery({
+    connection,
+    href,
+    hivePartitioning,
+    select:
+      "ST_AsWKB(geometry) AS geometry, ST_GeometryType(geometry) AS geometry_type, id",
+    where,
+  });
   const geometry: Uint8Array[] = result.getChildAt(0)?.toArray();
+  const geometryType = result.getChildAt(1)?.toArray()[0]?.toLowerCase() as
+    | string
+    | undefined;
+  if (
+    !geometryType ||
+    !SUPPORTED_GEOMETRY_TYPES.includes(geometryType as SupportedGeometryType)
+  ) {
+    throw new Error(
+      `Unsupported geometry type: ${geometryType}. Supported types: ${SUPPORTED_GEOMETRY_TYPES.join(", ")}`
+    );
+  }
   const wkb = new Uint8Array(geometry?.flatMap((array) => [...array]));
   const valueOffsets = new Int32Array(geometry.length + 1);
   for (let i = 0, len = geometry.length; i < len; i++) {
     const current = valueOffsets[i];
     valueOffsets[i + 1] = current + geometry[i].length;
   }
-  const data: Data<Binary> = makeData({
+  const wkbData: Data<Binary> = makeData({
     type: new Binary(),
     data: wkb,
     valueOffsets,
   });
-  const polygons = io.parseWkb(data, io.WKBType.Polygon, 2);
-  const table = new Table({
-    // @ts-expect-error: 2769
-    geometry: makeVector(polygons),
-    id: vectorFromArray(result.getChild("id")?.toArray()),
-  });
-  table.schema.fields[0].metadata.set(
-    "ARROW:extension:name",
-    "geoarrow.polygon"
-  );
-  return table;
+  let table: Table | undefined = undefined;
+  if (geometryType === "polygon") {
+    const polygons = io.parseWkb(
+      wkbData,
+      io.WKBType.Polygon,
+      2
+    ) as data.PolygonData;
+    table = new Table({
+      geometry: makeVector(polygons),
+      id: vectorFromArray(result.getChild("id")?.toArray()),
+    });
+    table.schema.fields[0].metadata.set(
+      "ARROW:extension:name",
+      "geoarrow.polygon"
+    );
+  } else if (geometryType === "point") {
+    const points = io.parseWkb(wkbData, io.WKBType.Point, 2) as data.PointData;
+    table = new Table({
+      geometry: makeVector(points),
+      id: vectorFromArray(result.getChild("id")?.toArray()),
+    });
+    table.schema.fields[0].metadata.set(
+      "ARROW:extension:name",
+      "geoarrow.point"
+    );
+  }
+  return {
+    table,
+    geometryType: geometryType as SupportedGeometryType | undefined,
+  };
 }
 
-export async function getStacGeoparquetItem(
-  href: string,
-  connection: AsyncDuckDBConnection,
-  id: string
-) {
-  const result = await connection.query(
-    `SELECT * REPLACE ST_AsGeoJSON(geometry) as geometry FROM read_parquet('${href}') WHERE id = '${id}'`
-  );
+export async function fetchStacGeoparquetItem({
+  id,
+  href,
+  connection,
+  hivePartitioning,
+}: {
+  id: string;
+  href: string;
+  connection: AsyncDuckDBConnection;
+  hivePartitioning: boolean;
+}) {
+  const result = await executeDuckdbQuery({
+    connection,
+    href,
+    hivePartitioning,
+    select: "* REPLACE ST_AsGeoJSON(geometry) as geometry",
+    where: `id = '${id}'`,
+  });
   const item = stacWasm.arrowToStacJson(result)[0];
   item.geometry = JSON.parse(item.geometry);
   return item;
 }
 
-async function getStacGeoparquetDatetimeColumns(
+async function fetchStacGeoparquetDatetimeColumns(
   href: string,
-  connection: AsyncDuckDBConnection
+  connection: AsyncDuckDBConnection,
+  hivePartitioning: boolean
 ) {
   const describeResult = await connection.query(
-    `DESCRIBE SELECT * FROM read_parquet('${href}')`
+    `DESCRIBE SELECT * FROM read_parquet('${href}', hive_partitioning = ${hivePartitioning})`
   );
   const describe = describeResult.toArray().map((row) => row.toJSON());
   const columnNames = describe.map((row) => row.column_name);
+  const containsDates: boolean = columnNames.some((columnName: string) => {
+    return columnName.includes("date");
+  });
+
+  if (!containsDates)
+    return {
+      startDatetimeColumnName: null,
+      endDatetimeColumnName: null,
+    };
+
   const startDatetimeColumnName = columnNames.includes("start_datetime")
     ? "start_datetime"
     : "datetime";
